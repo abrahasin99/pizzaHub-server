@@ -1,0 +1,26 @@
+{
+  "name": "pizzahub-server",
+  "version": "1.0.0",
+  "description": "Express API server for PizzaHub — role-based pizza ordering and delivery platform",
+  "main": "index.js",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch index.js",
+    "start": "node index.js",
+    "test": "node --test"
+  },
+  "keywords": [
+    "pizza",
+    "ordering",
+    "express",
+    "mongodb"
+  ],
+  "license": "UNLICENSED",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "mongodb": "^8.0.0",
+    "stripe": "^23.4.0"
+  }
+}
