@@ -3,6 +3,13 @@ import cors from "cors";
 import { config } from "./config/env.js";
 import { apiRouter } from "./routes/index.js";
 import { notFoundHandler, errorHandler } from "./middleware/errorHandler.js";
+import Stripe from "stripe";
+import { AppError } from "./middleware/AppError.js";
+import { getCollection } from "./db/collections.js";
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
+  apiVersion: "2024-09-30",
+});
 
 export function createApp() {
   const app = express();
@@ -12,7 +19,91 @@ export function createApp() {
   // Stripe verifies webhooks against the exact raw bytes that were sent, so the
   // raw body parser must run before express.json() and is scoped to the webhook
   // path only. Everything else keeps the normal JSON parser.
-  app.use("/api/webhooks/stripe", express.raw({ type: "application/json" }));
+  app.use(
+    "/api/webhooks/stripe",
+    express.raw({ type: "application/json" }),
+    async (req, res, next) => {
+      const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+
+      let event;
+
+      try {
+        event = stripe.webhooks.constructEvent(
+          req.stripeBody,
+          webhookSecret,
+          req.headers["stripe-signature"]
+        );
+      } catch (err) {
+        console.error(`[stripe] Webhook signature verification failed: ${err.message}`);
+        throw new AppError(
+          "Webhook signature verification failed",
+          400
+        );
+      }
+
+      // Handle the checkout.session.completed event
+      if (event.type === "checkout.session.completed") {
+        const session = event.data.object;
+
+        const vendorId = session.metadata?.vendorId;
+
+        if (!vendorId) {
+          console.error("[stripe] Missing vendorId in webhook metadata");
+          throw new AppError("Invalid webhook payload", 400);
+        }
+
+        const vendorsCollection = await getCollection("users");
+        const transactionsCollection = await getCollection("transactions");
+
+        // Update vendor subscription
+        await vendorsCollection.updateOne(
+          { _id: vendorId },
+          {
+            $set: {
+              subscriptionPlan: "premium",
+              subscriptionExpiresAt: new Date(Date.now() + 30 * 365 * 24 * 60 * 60 * 1000),
+            },
+          }
+        );
+
+        // Save transaction record
+        await transactionsCollection.insertOne({
+          vendorId,
+          plan: "premium",
+          amount: session.amount_total / 100,
+          currency: session.currency || "usd",
+          stripeSessionId: session.id,
+          status: "succeeded",
+          createdAt: new Date(),
+        });
+
+        console.log(`[stripe] Vendor ${vendorId} upgraded to Premium via webhook`);
+      }
+
+      // Handle payment failed
+      if (event.type === "checkout.session.expired" || event.type === "payment_intent.payment_failed") {
+        const session = event.data.object;
+
+        const vendorsCollection = await getCollection("users");
+        const transactionsCollection = await getCollection("transactions");
+
+        // Save failed transaction
+        await transactionsCollection.insertOne({
+          vendorId: session.metadata?.vendorId,
+          plan: "free",
+          amount: 0,
+          currency: "usd",
+          stripeSessionId: session.id,
+          status: "failed",
+          createdAt: new Date(),
+        });
+
+        console.log(`[stripe] Payment failed for vendor ${session.metadata?.vendorId}`);
+      }
+
+      res.json({ received: true });
+    }
+  );
 
   app.use(
     cors({
