@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { getDb } from "../db/connection.js";
+import { userRouter } from "./user.routes.js";
 
 export const apiRouter = Router();
 
@@ -17,3 +18,6 @@ apiRouter.get(
     res.json({ success: true, status: "ok", database: db.databaseName });
   }),
 );
+
+// Authenticated profile routes.
+apiRouter.use("/", userRouter);
