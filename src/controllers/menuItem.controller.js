@@ -1,8 +1,70 @@
+import { ObjectId } from "mongodb";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { getCollection } from "../db/collections.js";
 import { AppError } from "../middleware/AppError.js";
 import { verifyToken } from "../middleware/verifyToken.js";
 import { requireRole } from "../middleware/requireRole.js";
+
+/** Menu items are stored with ObjectId _ids; route params arrive as strings. */
+function parseObjectId(id) {
+  return typeof id === "string" && /^[a-f\d]{24}$/i.test(id)
+    ? new ObjectId(id)
+    : null;
+}
+
+/** Ownership checks: stored ObjectIds never === a fresh ObjectId/string. */
+function sameId(a, b) {
+  return a != null && b != null && String(a) === String(b);
+}
+
+/** Client sends `images: string[]`; older callers sent a single `imageUrl`. */
+function normalizeImages(body) {
+  if (Array.isArray(body.images)) {
+    return body.images
+      .filter((url) => typeof url === "string" && url.trim())
+      .map((url) => url.trim());
+  }
+  if (typeof body.imageUrl === "string" && body.imageUrl.trim()) {
+    return [body.imageUrl.trim()];
+  }
+  return undefined;
+}
+
+/** Statuses a vendor may toggle between — never approval, never pending. */
+const LIVE_STATUSES = ["approved", "active"];
+
+/** Free-plan cap on published menu items (mirrors client's PLAN_LIMITS). */
+const FREE_PLAN_MAX_ITEMS = 3;
+
+/** Load a vendor's plan fail-closed (anything not "premium" is "free"). */
+async function getVendorPlan(vendorId) {
+  const usersCollection = await getCollection("users");
+  const oid = parseObjectId(String(vendorId)) ?? vendorId;
+  const vendorDoc = await usersCollection.findOne({ _id: oid });
+  return vendorDoc?.subscriptionPlan === "premium" ? "premium" : "free";
+}
+
+/**
+ * Guard the free-plan cap before an item becomes (or stays) live:
+ * a free vendor may have at most FREE_PLAN_MAX_ITEMS live items.
+ * Throws 403 when the cap is already reached.
+ */
+async function assertVendorWithinLimit(collection, vendorId, excludeId = null) {
+  if ((await getVendorPlan(vendorId)) === "premium") return;
+
+  const filter = {
+    vendorId: parseObjectId(String(vendorId)) ?? vendorId,
+    status: { $in: LIVE_STATUSES },
+    ...(excludeId && { _id: { $ne: excludeId } }),
+  };
+  const liveCount = await collection.countDocuments(filter);
+  if (liveCount >= FREE_PLAN_MAX_ITEMS) {
+    throw new AppError(
+      `Free plan vendors can publish a maximum of ${FREE_PLAN_MAX_ITEMS} active menu items. Upgrade to Premium for unlimited items.`,
+      403
+    );
+  }
+}
 
 /**
  * GET /api/menu - Public: list approved + active menu items with search/filter/sort
@@ -106,23 +168,52 @@ export const getFeaturedItems = asyncHandler(async (_req, res, next) => {
 export const getMenuItemById = asyncHandler(async (req, res, next) => {
   const collection = await getCollection("menuItems");
 
-  const { id } = req.params;
+  const objectId = parseObjectId(req.params.id);
 
-  if (!/^[a-f\d]{24}$/i.test(id)) {
+  if (!objectId) {
     throw new AppError("Invalid menu item ID", 404);
   }
 
-  const item = await collection.findOne({ _id: id });
+  const item = await collection.findOne({ _id: objectId });
 
   if (!item) {
     throw new AppError("Menu item not found", 404);
   }
 
-  if (!["approved", "active"].includes(item.status)) {
+  if (!LIVE_STATUSES.includes(item.status)) {
     throw new AppError("Menu item not available", 404);
   }
 
   res.json({ success: true, item });
+});
+
+/**
+ * GET /api/vendor/menu - Vendor: list own menu items (all statuses)
+ */
+export const listVendorMenuItems = asyncHandler(async (req, res) => {
+  const collection = await getCollection("menuItems");
+  const { page = 1, limit = 20 } = req.query;
+
+  const filter = { vendorId: req.user.id };
+  const skip = (Number(page) - 1) * Number(limit);
+
+  const [items, total] = await Promise.all([
+    collection
+      .find(filter)
+      .sort({ createdAt: -1 })
+      .skip(skip)
+      .limit(Number(limit))
+      .toArray(),
+    collection.countDocuments(filter),
+  ]);
+
+  res.json({
+    success: true,
+    items,
+    total,
+    page: Number(page),
+    pages: Math.ceil(total / Number(limit)),
+  });
 });
 
 /**
@@ -136,14 +227,8 @@ export const createMenuItem = asyncHandler(async (req, res, next) => {
     throw new AppError("Only vendors can add menu items", 403);
   }
 
-  const {
-    itemName,
-    category,
-    description,
-    price,
-    location,
-    imageUrl,
-  } = req.body;
+  const { itemName, category, description, price, location } = req.body;
+  const images = normalizeImages(req.body) ?? [];
 
   if (!itemName || !category || price == null || !location) {
     throw new AppError("Missing required fields: itemName, category, price, location", 400);
@@ -153,19 +238,17 @@ export const createMenuItem = asyncHandler(async (req, res, next) => {
     throw new AppError("Price must be a positive number", 400);
   }
 
-  // Check subscription limits for free vendors
-  const usersCollection = await getCollection("users");
-  const vendorDoc = await usersCollection.findOne({ _id: user.id });
-
-  if (vendorDoc && vendorDoc.subscriptionPlan === "free") {
+  // Free-plan cap: pending items reserve a slot too, so a vendor cannot
+  // create unlimited pendings and have them all approved later.
+  if ((await getVendorPlan(user.id)) === "free") {
     const existingCount = await collection.countDocuments({
       vendorId: user.id,
-      status: { $in: ["approved", "active"] },
+      status: { $in: ["pending", "approved", "active"] },
     });
 
-    if (existingCount >= 3) {
+    if (existingCount >= FREE_PLAN_MAX_ITEMS) {
       throw new AppError(
-        "Free plan vendors can have maximum 3 active menu items. Upgrade to Premium for unlimited items.",
+        `Free plan vendors can publish a maximum of ${FREE_PLAN_MAX_ITEMS} menu items (pending + active). Upgrade to Premium for unlimited items.`,
         403
       );
     }
@@ -178,7 +261,9 @@ export const createMenuItem = asyncHandler(async (req, res, next) => {
     description: description || "",
     price,
     location,
-    images: imageUrl ? [imageUrl] : [],
+    images,
+    // Always starts as "pending" — only an admin can approve it (which is
+    // what makes it appear in the public menu). Never trust a client status.
     status: "pending",
     createdAt: new Date(),
   };
@@ -197,28 +282,24 @@ export const createMenuItem = asyncHandler(async (req, res, next) => {
 export const updateMenuItem = asyncHandler(async (req, res, next) => {
   const collection = await getCollection("menuItems");
 
-  const { id } = req.params;
-
-  if (!/^[a-f\d]{24}$/i.test(id)) {
+  const objectId = parseObjectId(req.params.id);
+  if (!objectId) {
     throw new AppError("Invalid menu item ID", 400);
   }
 
-  const item = await collection.findOne({ _id: id });
+  const item = await collection.findOne({ _id: objectId });
   if (!item) {
     throw new AppError("Menu item not found", 404);
   }
-  if (item.vendorId !== req.user.id) {
+  if (!sameId(item.vendorId, req.user.id)) {
     throw new AppError("Not authorized to modify another vendor's item", 403);
   }
 
-  const {
-    itemName,
-    category,
-    description,
-    price,
-    location,
-    status,
-  } = req.body;
+  // NOTE: `status` is deliberately not updatable here — vendors must not be
+  // able to approve their own items. Approval is admin-only; visibility
+  // toggling of already-approved items goes through PATCH /:id/status.
+  const { itemName, category, description, price, location } = req.body;
+  const images = normalizeImages(req.body);
 
   if (
     itemName === undefined &&
@@ -226,7 +307,7 @@ export const updateMenuItem = asyncHandler(async (req, res, next) => {
     description === undefined &&
     price === undefined &&
     location === undefined &&
-    status === undefined
+    images === undefined
   ) {
     throw new AppError("No fields to update", 400);
   }
@@ -241,12 +322,12 @@ export const updateMenuItem = asyncHandler(async (req, res, next) => {
     ...(description !== undefined && { description }),
     ...(price !== undefined && { price }),
     ...(location !== undefined && { location }),
-    ...(status !== undefined && { status }),
+    ...(images !== undefined && { images }),
     updatedAt: new Date(),
   };
 
   const result = await collection.findOneAndUpdate(
-    { _id: id },
+    { _id: objectId },
     { $set: update },
     { returnDocument: "after" }
   );
@@ -260,21 +341,20 @@ export const updateMenuItem = asyncHandler(async (req, res, next) => {
 export const deleteMenuItem = asyncHandler(async (req, res, next) => {
   const collection = await getCollection("menuItems");
 
-  const { id } = req.params;
-
-  if (!/^[a-f\d]{24}$/i.test(id)) {
+  const objectId = parseObjectId(req.params.id);
+  if (!objectId) {
     throw new AppError("Invalid menu item ID", 400);
   }
 
-  const item = await collection.findOne({ _id: id });
+  const item = await collection.findOne({ _id: objectId });
   if (!item) {
     throw new AppError("Menu item not found", 404);
   }
-  if (item.vendorId !== req.user.id) {
+  if (!sameId(item.vendorId, req.user.id)) {
     throw new AppError("Not authorized to delete another vendor's item", 403);
   }
 
-  await collection.findOneAndDelete({ _id: id });
+  await collection.findOneAndDelete({ _id: objectId });
 
   res.json({ success: true, message: "Menu item deleted successfully" });
 });
@@ -285,25 +365,43 @@ export const deleteMenuItem = asyncHandler(async (req, res, next) => {
 export const toggleMenuItemStatus = asyncHandler(async (req, res, next) => {
   const collection = await getCollection("menuItems");
 
-  const { id } = req.params;
-
-  if (!/^[a-f\d]{24}$/i.test(id)) {
+  const objectId = parseObjectId(req.params.id);
+  if (!objectId) {
     throw new AppError("Invalid menu item ID", 400);
   }
 
-  const item = await collection.findOne({ _id: id });
+  const item = await collection.findOne({ _id: objectId });
   if (!item) {
     throw new AppError("Menu item not found", 404);
   }
 
-  if (item.vendorId !== req.user.id && req.user.role !== "admin") {
+  if (!sameId(item.vendorId, req.user.id) && req.user.role !== "admin") {
     throw new AppError("Not authorized to change this item's status", 403);
   }
 
-  const newStatus = item.status === "approved" ? "inactive" : "approved";
+  // Vendors may only show/hide items an admin has already approved. Toggling
+  // a pending/rejected item must never approve it.
+  const isLive = LIVE_STATUSES.includes(item.status);
+  if (!isLive && item.status !== "inactive") {
+    throw new AppError(
+      "Only approved items can be shown or hidden — this item is awaiting admin review",
+      400
+    );
+  }
+
+  const requested = req.body?.status;
+  if (requested !== undefined && !["approved", "inactive"].includes(requested)) {
+    throw new AppError("Vendors can only set status to 'approved' or 'inactive'", 400);
+  }
+  const newStatus = requested ?? (isLive ? "inactive" : "approved");
+
+  // Re-showing a hidden item must respect the owner's free-plan cap.
+  if (LIVE_STATUSES.includes(newStatus)) {
+    await assertVendorWithinLimit(collection, item.vendorId, objectId);
+  }
 
   const result = await collection.findOneAndUpdate(
-    { _id: id },
+    { _id: objectId },
     { $set: { status: newStatus, updatedAt: new Date() } },
     { returnDocument: "after" }
   );

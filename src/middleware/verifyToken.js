@@ -1,4 +1,5 @@
 import { jwtVerify } from "jose";
+import { ObjectId } from "mongodb";
 import { config } from "../config/env.js";
 import { getCollection } from "../db/collections.js";
 import { getJwks } from "../utils/jwks.js";
@@ -63,7 +64,11 @@ export const verifyToken = asyncHandler(async (req, _res, next) => {
   if (!userId) throw unauthorized("Token is missing its subject claim.");
 
   const users = await getCollection("users");
-  const user = await users.findOne({ _id: userId });
+  // Better Auth's Mongo adapter stores _id as an ObjectId, while the JWT sub
+  // is a string — querying with the raw string never matches.
+  const user = await users.findOne({
+    _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId,
+  });
 
   if (!user) throw unauthorized("This account no longer exists.");
   if (user.isBlocked) throw forbidden("This account has been blocked. Contact support.");
@@ -78,7 +83,9 @@ export const verifyToken = asyncHandler(async (req, _res, next) => {
     businessName: user.businessName ?? null,
     subscriptionPlan: user.subscriptionPlan === "premium" ? "premium" : "free",
     subscriptionExpiresAt: user.subscriptionExpiresAt ?? null,
-    isBlocked: true,
+    // Blocked accounts were already rejected above, so this is false here —
+    // but report the stored value rather than a hardcoded constant.
+    isBlocked: Boolean(user.isBlocked),
   };
 
   next();

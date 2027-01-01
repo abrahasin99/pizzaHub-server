@@ -1,7 +1,21 @@
+import { ObjectId } from "mongodb";
 import { asyncHandler } from "../middleware/asyncHandler.js";
 import { getCollection } from "../db/collections.js";
 import { AppError } from "../middleware/AppError.js";
 import { verifyToken } from "../middleware/verifyToken.js";
+import { populateOrders } from "../utils/populateOrders.js";
+
+/** Documents are stored with ObjectId _ids; ids from requests arrive as strings. */
+function parseObjectId(id) {
+  return typeof id === "string" && /^[a-f\d]{24}$/i.test(id)
+    ? new ObjectId(id)
+    : null;
+}
+
+/** Ownership checks: stored ObjectIds never === a fresh ObjectId/string. */
+function sameId(a, b) {
+  return a != null && b != null && String(a) === String(b);
+}
 
 /**
  * POST /api/orders - Customer: place a new order
@@ -33,7 +47,7 @@ export const createOrder = asyncHandler(async (req, res, next) => {
 
   // Verify the menu item exists, is approved/active, and belongs to the vendor
   const menuItemsDb = await getCollection("menuItems");
-  const menuItem = await menuItemsDb.findOne({ _id: itemId });
+  const menuItem = await menuItemsDb.findOne({ _id: new ObjectId(itemId) });
 
   if (!menuItem) {
     throw new AppError("Menu item not found", 404);
@@ -45,7 +59,7 @@ export const createOrder = asyncHandler(async (req, res, next) => {
   }
 
   // Vendors cannot order their own items
-  if (menuItem.vendorId === user.id) {
+  if (sameId(menuItem.vendorId, user.id)) {
     throw new AppError("Vendors cannot order their own items", 403);
   }
 
@@ -94,12 +108,12 @@ export const getMyOrders = asyncHandler(async (req, res, next) => {
     throw new AppError("Only customers can view their orders", 403);
   }
 
-  const orders = await db
+  const rawOrders = await db
     .find({ customerId: user.id })
     .sort({ createdAt: -1 })
     .toArray();
 
-  res.json({ success: true, orders });
+  res.json({ success: true, orders: await populateOrders(rawOrders) });
 });
 
 /**
@@ -113,12 +127,12 @@ export const getVendorOrders = asyncHandler(async (req, res, next) => {
     throw new AppError("Only vendors can view their orders", 403);
   }
 
-  const orders = await db
+  const rawOrders = await db
     .find({ vendorId: user.id })
     .sort({ createdAt: -1 })
     .toArray();
 
-  res.json({ success: true, orders });
+  res.json({ success: true, orders: await populateOrders(rawOrders) });
 });
 
 /**
@@ -134,16 +148,17 @@ export const setOrderStatus = asyncHandler(async (req, res, next) => {
     throw new AppError("Invalid order ID or status. Must be 'accepted' or 'rejected'", 400);
   }
 
-  if (!/^[a-f\d]{24}$/i.test(id)) {
+  const objectId = parseObjectId(id);
+  if (!objectId) {
     throw new AppError("Invalid order ID", 400);
   }
 
   // Verify ownership - vendor can only modify their own orders
-  const order = await db.findOne({ _id: id });
+  const order = await db.findOne({ _id: objectId });
   if (!order) {
     throw new AppError("Order not found", 404);
   }
-  if (order.vendorId !== req.user.id) {
+  if (!sameId(order.vendorId, req.user.id)) {
     throw new AppError("Not authorized to modify another vendor's order", 403);
   }
 
@@ -156,7 +171,7 @@ export const setOrderStatus = asyncHandler(async (req, res, next) => {
   }
 
   const result = await db.findOneAndUpdate(
-    { _id: id },
+    { _id: objectId },
     { $set: { status, updatedAt: new Date() } },
     { returnDocument: "after" }
   );
@@ -182,14 +197,16 @@ export const cancelOrder = asyncHandler(async (req, res, next) => {
     throw new AppError("Only customers can cancel orders", 403);
   }
 
+  const objectId = new ObjectId(id);
+
   // Find the order
-  const order = await db.findOne({ _id: id });
+  const order = await db.findOne({ _id: objectId });
   if (!order) {
     throw new AppError("Order not found", 404);
   }
 
   // Customers can only cancel their own orders
-  if (order.customerId !== user.id) {
+  if (!sameId(order.customerId, user.id)) {
     throw new AppError("You can only cancel your own orders", 403);
   }
 
@@ -202,7 +219,7 @@ export const cancelOrder = asyncHandler(async (req, res, next) => {
   }
 
   const result = await db.findOneAndUpdate(
-    { _id: id },
+    { _id: objectId },
     { $set: { status: "cancelled", updatedAt: new Date() } },
     { returnDocument: "after" }
   );

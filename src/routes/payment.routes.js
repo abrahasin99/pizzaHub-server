@@ -12,7 +12,7 @@ const router = Router();
 // --- Vendor payment routes ---
 
 /** POST /api/payments/checkout - Vendor: create Stripe Checkout Session */
-router.post("/", verifyToken, requireRole("vendor"), createCheckoutSession);
+router.post("/checkout", verifyToken, requireRole("vendor"), createCheckoutSession);
 
 /** GET /api/payments/status/:sessionId - Vendor: check payment status */
 router.get("/status/:sessionId", verifyToken, getPaymentStatus);

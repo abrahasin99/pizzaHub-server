@@ -4,9 +4,8 @@ import { getCollection } from "../db/collections.js";
 import { AppError } from "../middleware/AppError.js";
 import { verifyToken } from "../middleware/verifyToken.js";
 
+// No apiVersion pin (see app.js) — the installed SDK rejects old pins.
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
-  apiVersion: "2024-09-30",
-  // Add timeout options
   maxNetworkRetries: 2,
 });
 
@@ -34,7 +33,8 @@ export const createCheckoutSession = asyncHandler(async (req, res, next) => {
 
   // Create Stripe Checkout Session
   const session = await stripe.checkout.sessions.create({
-    payment_method_types: ["card"],
+    // Newer Stripe APIs dropped payment_method_types in favour of this.
+    allowed_payment_method_types: ["card"],
     line_items: [
       {
         price_data: {
@@ -49,15 +49,14 @@ export const createCheckoutSession = asyncHandler(async (req, res, next) => {
       },
     ],
     mode: "payment",
-    client_reference_id: user.id,
+    // Stripe metadata/reference values must be strings; user.id is an ObjectId.
+    client_reference_id: String(user.id),
     success_url: `${process.env.FRONTEND_URL}/payment-success?session_id={CHECKOUT_SESSION_ID}`,
     cancel_url: `${process.env.FRONTEND_URL}/payment-cancelled`,
     metadata: {
-      vendorId: user.id,
+      vendorId: String(user.id),
       plan: "premium",
     },
-    // Idempotency key to prevent duplicate sessions
-    client_expires_hours: 24,
   });
 
   res.json({

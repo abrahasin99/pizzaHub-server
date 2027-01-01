@@ -4,6 +4,7 @@ import {
   getLocations,
   getFeaturedItems,
   getMenuItemById,
+  listVendorMenuItems,
   createMenuItem,
   updateMenuItem,
   deleteMenuItem,
@@ -12,39 +13,40 @@ import {
 import { verifyToken } from "../middleware/verifyToken.js";
 import { requireRole } from "../middleware/requireRole.js";
 
-const router = Router();
-
-// --- Public routes ---
+/** Public menu routes — mounted at /api/menu. Only approved items are exposed. */
+export const menuRouter = Router();
 
 /** GET /api/menu - List approved + active items with search/filter/sort */
-router.get("/", listMenuItems);
+menuRouter.get("/", listMenuItems);
 
 /** GET /api/menu/locations - Get unique locations for filter */
-router.get("/locations", getLocations);
+menuRouter.get("/locations", getLocations);
 
 /** GET /api/menu/featured - Get featured items for homepage */
-router.get("/featured", getFeaturedItems);
+menuRouter.get("/featured", getFeaturedItems);
 
 /** GET /api/menu/:id - Single menu item detail */
-router.get("/:id", getMenuItemById);
+menuRouter.get("/:id", getMenuItemById);
 
-// --- Vendor protected routes ---
+/** Vendor menu routes — mounted at /api/vendor/menu (vendor role required). */
+export const vendorMenuRouter = Router();
 
-/** POST /api/vendor/menu - Create new menu item (vendor only) */
-router.post("/", verifyToken, requireRole("vendor"), createMenuItem);
+/** GET /api/vendor/menu - Vendor: list own menu items (all statuses) */
+vendorMenuRouter.get("/", verifyToken, requireRole("vendor"), listVendorMenuItems);
 
-/** PUT /api/vendor/menu/:id - Update menu item (vendor only) */
-router.put("/:id", verifyToken, requireRole("vendor"), updateMenuItem);
+/** POST /api/vendor/menu - Vendor: create new menu item (starts as pending) */
+vendorMenuRouter.post("/", verifyToken, requireRole("vendor"), createMenuItem);
 
-/** DELETE /api/vendor/menu/:id - Delete menu item (vendor only) */
-router.delete("/:id", verifyToken, requireRole("vendor"), deleteMenuItem);
+/** PUT /api/vendor/menu/:id - Vendor: update own menu item */
+vendorMenuRouter.put("/:id", verifyToken, requireRole("vendor"), updateMenuItem);
 
-/** PATCH /api/vendor/menu/:id/status - Toggle item status (vendor only) */
-router.patch(
+/** DELETE /api/vendor/menu/:id - Vendor: delete own menu item */
+vendorMenuRouter.delete("/:id", verifyToken, requireRole("vendor"), deleteMenuItem);
+
+/** PATCH /api/vendor/menu/:id/status - Vendor: show/hide own approved item */
+vendorMenuRouter.patch(
   "/:id/status",
   verifyToken,
   requireRole("vendor"),
   toggleMenuItemStatus
 );
-
-export const menuItemRouter = router;

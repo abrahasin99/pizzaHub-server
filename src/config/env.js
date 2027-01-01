@@ -75,7 +75,9 @@ export const config = Object.freeze({
 
   /** Issuer/audience must match the client's Better Auth jwt() options exactly. */
   authIssuer: requireUrl("AUTH_ISSUER"),
-  authAudience: requireUrl("AUTH_AUDIENCE"),
+  // Audience is an opaque identifier ("pizzahub-api"), not necessarily a URL —
+  // do not run it through requireUrl(), which would reject non-URL values.
+  authAudience: process.env.AUTH_AUDIENCE.trim(),
   authJwksUrl: process.env.AUTH_JWKS_URL.trim(),
 
   stripeSecretKey: process.env.STRIPE_SECRET_KEY.trim(),

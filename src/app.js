@@ -6,10 +6,18 @@ import { notFoundHandler, errorHandler } from "./middleware/errorHandler.js";
 import Stripe from "stripe";
 import { AppError } from "./middleware/AppError.js";
 import { getCollection } from "./db/collections.js";
+import { ObjectId } from "mongodb";
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
-  apiVersion: "2024-09-30",
-});
+/** Webhook metadata carries ids as strings; user _ids are stored as ObjectIds. */
+function toObjectId(value) {
+  return typeof value === "string" && /^[a-f\d]{24}$/i.test(value)
+    ? new ObjectId(value)
+    : value;
+}
+
+// No apiVersion pin: the installed stripe-node SDK rejects old pinned
+// versions (it validates against its own supported list at request time).
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 export function createApp() {
   const app = express();
@@ -25,13 +33,26 @@ export function createApp() {
     async (req, res, next) => {
       const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
+      if (!webhookSecret) {
+        throw new AppError(
+          "Stripe webhook secret is not configured (STRIPE_WEBHOOK_SECRET) — run `stripe listen --forward-to localhost:8000/api/webhooks/stripe` and set the whsec_ value",
+          503
+        );
+      }
+
       let event;
 
       try {
+        // express.raw() puts the exact request bytes in req.body — that raw
+        // payload is what Stripe signs. (Previously this read the never-set
+        // req.stripeBody, so verification always threw and no payment ever
+        // activated Premium.)
+        // NOTE: stripe-node v23's constructEvent is (payload, header, secret)
+        // — the header comes BEFORE the secret, unlike older SDK versions.
         event = stripe.webhooks.constructEvent(
-          req.stripeBody,
-          webhookSecret,
-          req.headers["stripe-signature"]
+          req.body,
+          req.headers["stripe-signature"],
+          webhookSecret
         );
       } catch (err) {
         console.error(`[stripe] Webhook signature verification failed: ${err.message}`);
@@ -57,7 +78,7 @@ export function createApp() {
 
         // Update vendor subscription
         await vendorsCollection.updateOne(
-          { _id: vendorId },
+          { _id: toObjectId(vendorId) },
           {
             $set: {
               subscriptionPlan: "premium",
